@@ -11,6 +11,7 @@ import {
   extractJsonPayload,
   extractSitemapPaths,
   renderMarkdown,
+  runCfJson,
   type PulseReport,
 } from "../src/cf-pulse.ts";
 
@@ -236,5 +237,33 @@ describe("cf-pulse helpers", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("runCfJson retries once on transient empty JSON error and never retries HTTP 403", async () => {
+    let transientCalls = 0;
+    const okResult = await runCfJson<Array<{ name: string }>>(["zones", "list", "-q"], {
+      retryDelayMs: 0,
+      exec: async () => {
+        transientCalls++;
+        if (transientCalls === 1) {
+          return { stdout: "", stderr: "Unexpected end of JSON input", exitCode: 1 };
+        }
+        return { stdout: '[{"name":"acme-edge.dev"}]', stderr: "", exitCode: 0 };
+      },
+    });
+    expect(transientCalls).toBe(2);
+    expect(okResult).toEqual([{ name: "acme-edge.dev" }]);
+
+    let authCalls = 0;
+    await expect(
+      runCfJson(["sql", "query", "SELECT 1"], {
+        retryDelayMs: 0,
+        exec: async () => {
+          authCalls++;
+          return { stdout: "", stderr: "HTTP 403 Forbidden", exitCode: 1 };
+        },
+      }),
+    ).rejects.toThrow("HTTP 403");
+    expect(authCalls).toBe(1);
   });
 });

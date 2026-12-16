@@ -322,34 +322,74 @@ export function detectAnomalies(report: Pick<ZoneReport, "domain" | "rum" | "htt
   return anomalies;
 }
 
+const TRANSIENT_CF_ERROR_RE =
+  /unexpected end of json input|no json payload found|econnreset|etimedout|socket hang up|fetch failed|http 502|http 503|http 504/i;
+const DETERMINISTIC_CF_ERROR_RE = /\b(400|401|403|404)\b|forbidden|unauthorized/i;
+
 /**
- * Executes a `cf` CLI command and parses its JSON output.
+ * Returns true when a `cf` CLI error represents a transient transport or empty-JSON glitch.
  */
-export async function runCfJson<T>(args: string[]): Promise<T> {
-  const proc = Bun.spawn(["cf", ...args], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+export function isTransientCfError(detail: string): boolean {
+  if (DETERMINISTIC_CF_ERROR_RE.test(detail)) return false;
+  return TRANSIENT_CF_ERROR_RE.test(detail);
+}
 
-  const [stdoutText, stderrText, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+/**
+ * Executes a `cf` CLI command and parses its JSON output, retrying transient errors once.
+ */
+export async function runCfJson<T>(
+  args: string[],
+  opts?: {
+    retries?: number;
+    retryDelayMs?: number;
+    exec?: (args: string[]) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  },
+): Promise<T> {
+  const retries = opts?.retries ?? 1;
+  const retryDelayMs = opts?.retryDelayMs ?? 750;
+  const exec =
+    opts?.exec ??
+    (async (cmdArgs: string[]) => {
+      const proc = Bun.spawn(["cf", ...cmdArgs], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, stderr, exitCode };
+    });
 
-  if (exitCode !== 0) {
-    const detail = (stderrText || stdoutText).trim().slice(0, 400);
-    throw new Error(`cf ${args.slice(0, 3).join(" ")} failed (exit ${exitCode}): ${detail}`);
-  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { stdout, stderr, exitCode } = await exec(args);
 
-  try {
-    return extractJsonPayload<T>(stdoutText);
-  } catch (err) {
-    const combined = `${stdoutText}\n${stderrText}`;
-    if (stderrText.trim()) {
-      return extractJsonPayload<T>(combined);
+      if (exitCode !== 0) {
+        const detail = (stderr || stdout).trim().slice(0, 400);
+        throw new Error(`cf ${args.slice(0, 3).join(" ")} failed (exit ${exitCode}): ${detail}`);
+      }
+
+      try {
+        return extractJsonPayload<T>(stdout);
+      } catch (err) {
+        const combined = `${stdout}\n${stderr}`;
+        if (stderr.trim()) {
+          return extractJsonPayload<T>(combined);
+        }
+        throw err;
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (attempt < retries && isTransientCfError(message)) {
+        if (retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        }
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
 }
 
